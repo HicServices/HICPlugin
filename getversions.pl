@@ -2,11 +2,11 @@
 
 use strict;
 
-open my $rdmp, '<', "Rdmp/SharedAssemblyInfo.cs" or die "Rdmp/SharedAssemblyInfo.cs:$1\n";
+open my $rdmp, '<', "Rdmp/SharedAssemblyInfo.cs" or die "Rdmp/SharedAssemblyInfo.cs: $!\n";
 while(<$rdmp>) {
 	print "rdmpversion=$1\n" if /AssemblyInformationalVersion\("([^\"]+)"\)/;
 }
-open my $assembly, '<', "SharedAssemblyInfo.cs" or die "SharedAssemblyInfo.cs:$1\n";
+open my $assembly, '<', "SharedAssemblyInfo.cs" or die "SharedAssemblyInfo.cs: $!\n";
 while(<$assembly>) {
     print "version=$1\n" if /AssemblyInformationalVersion\("([^\"]+)"\)/;
 }
