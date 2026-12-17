@@ -29,6 +29,13 @@ credential and runs nothing. Whoever runs the script does so in their own SQL to
   UNION, INTERSECT and EXCEPT, as the cohort tree says. It returns a count table (one row per set, in the
   order the cohort tree combines them, with the set's ID and temp table, then a "Final cohort" row), and then
   the cohort, which it also keeps in `#rdmp_cohort`.
+
+  After the script fills a set's temp table, it removes the rows that have no patient identifier (NULL), with
+  a DELETE on that temp table. RDMP's cache throws those rows away when it stores a set, so the count table
+  and the cohort agree with RDMP's cached build. Without this step a NULL could reach the cohort, because SQL
+  Server treats two NULLs as equal in UNION, INTERSECT and EXCEPT. A blank identifier is not NULL and stays.
+  RDMP's cache cannot store a set that has one. A patient index table keeps all its rows. The script for
+  inspection shows RDMP's SQL, so it still returns the NULL.
 - **For inspection only.** One statement: RDMP's own no-cache SQL with the remote parts in `OPENQUERY`. SQL
   Server plans it as one query, which can be very slow for a cohort with heavy sets. The header says not to
   run it on production. (In the code it is called the composite.)

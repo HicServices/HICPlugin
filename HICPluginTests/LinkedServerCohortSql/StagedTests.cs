@@ -70,6 +70,26 @@ public sealed class StagedTests : UnitTests
         Assert.That(staged.Count, Is.EqualTo(composite.Count));
     }
 
+    // RDMP's cache throws away the rows of a set that have no patient identifier (NULL). The staged script does the same
+    // with a DELETE right after it fills the set's temp table. A patient index table keeps all its rows.
+    [Test]
+    public void EachSetLosesItsRowsWithoutAnIdentifierRightAfterItsTempTableIsFilled()
+    {
+        var (home, remote, _, consumer) = Mixed();
+        var sql = _f.BuildStaged().Sql;
+        var combine = Index(sql, "SELECT * INTO #rdmp_cohort FROM");
+        foreach (var table in new[] { $"#rdmp_r{remote.ID}", $"#rdmp_s{home.ID}", $"#rdmp_s{consumer.ID}" })
+        {
+            var delete = Index(sql, $"DELETE FROM {table} WHERE [id] IS NULL;");
+            Assert.That(Index(sql, $"INTO {table}"), Is.LessThan(delete), $"{table} is filled before the DELETE");
+            Assert.That(delete, Is.LessThan(combine), $"the DELETE on {table} runs before the sets are combined");
+        }
+        Assert.That(sql, Does.Not.Contain("DELETE FROM #rdmp_pit"));
+        Assert.That(sql.Split("DELETE FROM").Length - 1, Is.EqualTo(4), "one DELETE for each of the four sets");
+        Assert.That(sql, Does.Contain("removes rows without a patient identifier (NULL), as RDMP's cache does."));
+        Assert.That(_f.Build().Sql, Does.Not.Contain("DELETE"), "the script for inspection shows RDMP's SQL");
+    }
+
     [Test]
     public void StagedScriptDropsDeclaresCopiesCombinesAndCountsInThatOrder()
     {

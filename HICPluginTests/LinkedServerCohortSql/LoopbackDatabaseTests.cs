@@ -187,6 +187,20 @@ public sealed class LoopbackDatabaseTests : DatabaseTests
         finally { foreach (var (table, server) in tables) { table.Server = server; table.SaveToDatabase(); } }
     }
 
+    /// <summary>Runs RDMP's own query for the cohort, without a cache and with every table on this server, and returns its
+    /// rows. RDMP refuses to write that query while a table is on another server.</summary>
+    private List<object> QueryRdmpWithEveryTableOnThisServer(CohortFixture fixture)
+    {
+        var rendered = fixture.Build();
+        var tables = rendered.TablesTouched.Select(t => (Table: t, Server: t.Server)).ToArray();
+        try
+        {
+            foreach (var (table, _) in tables) { table.Server = TestDatabaseSettings.ServerName; table.SaveToDatabase(); }
+            return Query($"USE {Quote(rendered.HomeDatabaseName)};" + new CohortQueryBuilder(fixture.Cic, null).SQL);
+        }
+        finally { foreach (var (table, server) in tables) { table.Server = server; table.SaveToDatabase(); } }
+    }
+
     [TestCase(SetOperation.UNION)] [TestCase(SetOperation.INTERSECT)] [TestCase(SetOperation.EXCEPT)]
     public void RemoteSetReturnsTheSamePatientsAsRdmpQuery(SetOperation operation)
     {
@@ -1043,6 +1057,113 @@ public sealed class LoopbackDatabaseTests : DatabaseTests
         AssertError468(() => QueryStaged(staged.ToScript()), "Binary and Alias have different collations and no COLLATE");
         var script = staged.ToScript().Replace(aliasLine, $"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_s{alias.ID}");
         Assert.That(QueryStaged(script), Is.EquivalentTo(new[] { "1", "3", "A" }));
+    }
+
+    // RDMP's cache throws away the rows of a set that have no patient identifier (NULL).
+    // SQL Server treats two NULLs as equal in UNION, INTERSECT and EXCEPT, so without that step a NULL can reach the cohort.
+    // First holds 1, 2 and NULL. Second holds 2, 3 and NULL. Third holds 2.
+    // By hand, without NULL: First UNION Second is 1, 2, 3. First INTERSECT Second is 2. First EXCEPT Third is 1.
+    // RDMP's own query and the script for inspection return a NULL as well in all three.
+    // The test then stores each set in RDMP's cache, and compares each temp table with the cache's table for that set, and
+    // the cohort with RDMP's cached build.
+    [Test]
+    public void TheStagedScriptRemovesRowsWithoutAnIdentifierAsRdmpsCacheDoes()
+    {
+        Execute($"""
+            USE {Quote(_dbA)};
+            CREATE TABLE dbo.NullFirst(id varchar(10) NULL);
+            CREATE TABLE dbo.NullSecond(id varchar(10) NULL);
+            CREATE TABLE dbo.NullThird(id varchar(10) NULL);
+            INSERT dbo.NullFirst VALUES ('1'),('2'),(NULL),(NULL);
+            INSERT dbo.NullSecond VALUES ('2'),('3'),(NULL);
+            INSERT dbo.NullThird VALUES ('2');
+            USE master;
+            """);
+        var pointer = CreateCache("RDMP_LINKED_TEST_NULL_CACHE_" + _suffix);
+        var manager = new CachedAggregateConfigurationResultsManager(pointer);
+
+        Check(SetOperation.UNION, "NullSecond", true, new object[] { "1", "2", "3" }, 2, 2, 3);
+        Check(SetOperation.INTERSECT, "NullSecond", true, new object[] { "2" }, 2, 2, 1);
+        Check(SetOperation.EXCEPT, "NullThird", false, new object[] { "1" }, 2, 1, 1);
+
+        void Check(SetOperation operation, string otherTable, bool linked, object[] expected, params int[] rows)
+        {
+            var f = new CohortFixture(CatalogueRepository);
+            var first = ImportSet(f, "NullFirst");
+            var other = ImportSet(f, otherTable, server: linked ? _link : null);
+            Operation(f, operation);
+            var withNull = expected.Append(DBNull.Value).ToArray();
+            Assert.That(QueryRdmpWithEveryTableOnThisServer(f), Is.EquivalentTo(withNull), $"{operation}: RDMP's own query keeps the NULL");
+            Assert.That(Query(f.Build().ToScript()), Is.EquivalentTo(withNull), $"{operation}: the script for inspection shows RDMP's SQL");
+            using var window = OpenWindow();
+            Assert.That(QueryStaged(f.BuildStaged().ToScript(), window, out var grid), Is.EquivalentTo(expected), $"{operation}: the staged script");
+            Assert.That(grid.Select(g => g.Rows), Is.EqualTo(rows), $"{operation}: the count table");
+
+            f.Cic.QueryCachingServer_ID = pointer.ID; f.Cic.SaveToDatabase();
+            foreach (var set in new[] { first, other })
+            {
+                CommitToCache(manager, f, set);
+                var cached = manager.GetLatestResultsTableUnsafe(set, AggregateOperation.IndexedExtractionIdentifierList);
+                var temp = (linked && set == other ? "#rdmp_r" : "#rdmp_s") + set.ID;
+                Assert.That(QueryOn(window, $"SELECT [id] FROM {temp}"), Is.EquivalentTo(Query($"SELECT * FROM {cached.GetFullyQualifiedName()}")),
+                    $"{operation}: {temp} holds the rows that RDMP's cache holds for the set");
+            }
+            var cachedBuild = new CohortQueryBuilder(f.Cic, null);
+            Assert.That(Query(cachedBuild.SQL), Is.EquivalentTo(expected), $"{operation}: RDMP's cached build");
+            Assert.That(cachedBuild.Results.CountOfCachedSubQueries, Is.EqualTo(2));
+            Assert.That(QueryOn(window, "SELECT [id] FROM #rdmp_cohort"), Is.EquivalentTo(Query(cachedBuild.SQL)), $"{operation}: #rdmp_cohort equals RDMP's cached build");
+        }
+    }
+
+    /// <summary>Creates a database for RDMP's cache and returns RDMP's record of it.</summary>
+    private ExternalDatabaseServer CreateCache(string name)
+    {
+        var cacheDatabase = _server.ExpectDatabase(name);
+        _createdDatabases.Add(cacheDatabase.GetRuntimeName());
+        var patcher = new QueryCachingPatcher();
+        new MasterDatabaseScriptExecutor(cacheDatabase).CreateAndPatchDatabase(patcher, new AcceptAllCheckNotifier());
+        var pointer = new ExternalDatabaseServer(CatalogueRepository, name, patcher);
+        pointer.SetProperties(cacheDatabase); pointer.SaveToDatabase();
+        return pointer;
+    }
+
+    /// <summary>Runs a set's own SQL and stores its patient list in RDMP's cache, as RDMP does after it builds a set.</summary>
+    private void CommitToCache(CachedAggregateConfigurationResultsManager manager, CohortFixture f, AggregateConfiguration set)
+    {
+        var sql = CohortQueryBuilderHelper.GetSQLForAggregate(set, new QueryBuilderArgs(null, null, null, null, f.Cic.GetAllParameters())).Sql;
+        using var command = Command($"USE {Quote(_dbA)};" + sql);
+        using var reader = command.ExecuteReader();
+        var data = new DataTable(); data.Load(reader); reader.Close();
+        manager.CommitResults(new CacheCommitIdentifierList(set, sql, data, new DatabaseColumnRequest("id", "varchar(10)"), 60));
+    }
+
+    // A blank identifier is not NULL, so the staged script keeps it, as RDMP's own query does. RDMP's cache cannot store a
+    // set that has one: it stops with an error. So there is no cached result for the staged script to follow here.
+    [Test]
+    public void ABlankIdentifierStaysInTheStagedScript()
+    {
+        Execute($"USE {Quote(_dbA)}; CREATE TABLE dbo.BlankIds(id varchar(10) NULL); INSERT dbo.BlankIds VALUES ('1'),(''),(NULL); USE master;");
+        var f = new CohortFixture(CatalogueRepository);
+        var set = ImportSet(f, "BlankIds");
+        Assert.That(QueryRdmpWithEveryTableOnThisServer(f), Is.EquivalentTo(new object[] { "1", "", DBNull.Value }));
+        Assert.That(QueryStaged(f.BuildStaged().ToScript(), null, out var grid), Is.EquivalentTo(new object[] { "1", "" }));
+        Assert.That(grid.Select(g => g.Rows), Is.EqualTo(new[] { 2, 2 }));
+        var manager = new CachedAggregateConfigurationResultsManager(CreateCache("RDMP_LINKED_TEST_BLANK_CACHE_" + _suffix));
+        Assert.That(() => CommitToCache(manager, f, set), Throws.Exception.With.Message.Contain("does not allow DBNull"),
+            "RDMP's cache stores a blank as NULL, which its identifier column refuses");
+    }
+
+    // A set whose only row has no patient identifier is empty in the staged script, and so is the cohort.
+    [Test]
+    public void ASetThatHoldsOnlyARowWithoutAnIdentifierIsEmptyInTheStagedScript()
+    {
+        Execute($"USE {Quote(_dbA)}; CREATE TABLE dbo.NullOnly(id varchar(10) NULL); INSERT dbo.NullOnly VALUES (NULL); USE master;");
+        var f = new CohortFixture(CatalogueRepository);
+        var set = ImportSet(f, "NullOnly");
+        Assert.That(f.BuildStaged().Sql, Does.Contain($"DELETE FROM #rdmp_s{set.ID} WHERE [id] IS NULL;"));
+        Assert.That(Query($"USE {Quote(_dbA)};" + new CohortQueryBuilder(f.Cic, null).SQL), Is.EquivalentTo(new object[] { DBNull.Value }));
+        Assert.That(QueryStaged(f.BuildStaged().ToScript(), null, out var grid), Is.Empty);
+        Assert.That(grid.Select(g => g.Rows), Is.EqualTo(new[] { 0, 0 }));
     }
 
     [Test]

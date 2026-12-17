@@ -10,7 +10,8 @@ namespace RdmpLinkedServerCohortSql;
 /// Writes the staged script, the one to run. First it copies each set and patient index table that lives on a linked server
 /// into a temp table, so the linked servers are only used for those copies. Next it runs each set on the home server as its own
 /// statement into a temp table. Last it combines the temp tables with UNION, INTERSECT and EXCEPT, as the cohort tree says.
-/// RDMP's cached build also runs each set on its own.
+/// RDMP's cached build also runs each set on its own. As RDMP's cache does, the script removes the rows of each set that
+/// have no patient identifier (NULL).
 /// </summary>
 internal static class StagedScriptWriter
 {
@@ -27,12 +28,12 @@ internal static class StagedScriptWriter
         foreach (var placement in rendered.Placements)
         {
             if (placement.Kind == SetPlacementKind.RemoteWhole)
-                far.Add((placement.TempTable, FarStage(placement, placement.TempTable)));
+                far.Add((placement.TempTable, FarStage(placement, placement.TempTable) + RemoveRowsWithoutIdentifier(placement, rendered)));
             else if (placement.Kind == SetPlacementKind.HomeWithRemotePit && far.All(f => f.Table != placement.PitTempTable))
                 far.Add((placement.PitTempTable, FarStage(placement, placement.PitTempTable)));
         }
         // Next, run each set on the home server into its own temp table.
-        var home = rendered.Placements.Where(p => p.Kind != SetPlacementKind.RemoteWhole).Select(p => (Table: p.TempTable, Sql: HomeStage(p))).ToList();
+        var home = rendered.Placements.Where(p => p.Kind != SetPlacementKind.RemoteWhole).Select(p => (Table: p.TempTable, Sql: HomeStage(p) + RemoveRowsWithoutIdentifier(p, rendered))).ToList();
         var tables = far.Select(f => f.Table).Concat(home.Select(h => h.Table)).Append(Result).ToArray();
 
         var sql = new StringBuilder();
@@ -42,6 +43,7 @@ internal static class StagedScriptWriter
         sql.Append(rendered.Declarations);
         if (rendered.Declarations.Length > 0 && !rendered.Declarations.EndsWith('\n')) sql.Append(nl);
         sql.Append("BEGIN TRY").Append(nl);
+        sql.Append("-- Each set goes into its own temp table. The DELETE after it removes rows without a patient identifier (NULL), as RDMP's cache does.").Append(nl);
         foreach (var (_, stage) in far) sql.Append(stage);
         foreach (var (_, stage) in home) sql.Append(stage);
 
@@ -78,6 +80,22 @@ internal static class StagedScriptWriter
         var columns = placement.RemoteBatchForm == RemoteBatchForm.Guarded ? "*" :
             string.Join(", ", placement.ResultColumns.Select(c => SqlServerOpenQueryWrapper.QuoteIdentifier(c.Name, placement.RemoteTables[0].GetQuerySyntaxHelper())));
         return $"SELECT {columns} INTO {table} FROM {placement.RemoteSql}{Environment.NewLine};{Environment.NewLine}";
+    }
+
+    /// <summary>
+    /// Removes the rows of a set's temp table that have no patient identifier (NULL). RDMP's cache throws those rows away
+    /// when it stores a set, so the count table and the cohort then agree with RDMP's cached build. A blank identifier
+    /// stays, as in RDMP's own query: RDMP's cache cannot store a set that has one. The DELETE runs after the set is in
+    /// its temp table, so a set with TOP X first takes its rows and then loses the NULL, as in RDMP. A patient index
+    /// table keeps all its rows.
+    /// </summary>
+    private static string RemoveRowsWithoutIdentifier(SetPlacement placement, RenderedCohort rendered)
+    {
+        var name = placement.Kind == SetPlacementKind.RemoteWhole
+            ? placement.RemoteIdentifierName
+            : placement.HomeColumns.Where(c => c.Dimension is { IsExtractionIdentifier: true })
+                .Select(c => SqlServerOpenQueryWrapper.QuoteIdentifier(c.Name, rendered.Syntax)).FirstOrDefault();
+        return name == null ? "" : $"DELETE FROM {placement.TempTable} WHERE {name} IS NULL;{Environment.NewLine}";
     }
 
     private static string HomeStage(SetPlacement placement)
