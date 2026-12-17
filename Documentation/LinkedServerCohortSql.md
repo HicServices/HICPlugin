@@ -105,11 +105,107 @@ The staged script also refuses three cases, which the script for inspection stil
 A set with TOP X gets a warning: RDMP writes TOP X without ORDER BY, so SQL Server may keep different rows on
 each run.
 
+## Patient identifiers with different collations
+
+A temp table keeps the collation of each set's patient identifier. SQL Server cannot combine two text columns
+that have different collations: the statement stops with error 468 (collation conflict). RDMP's own query for
+such a cohort stops with the same error. RDMP's cached build works, because the cache stores every set's
+identifier under the cache database's collation.
+
+The staged script avoids the error when all of these hold:
+
+- The catalogue records different collations for the identifiers of two sets.
+- No identifier has a COLLATE in the script's last statement, the one that combines the temp tables.
+- No identifier is recorded with a type that is not a character type, such as a number or a `uniqueidentifier`.
+- The identifier is at the same column position in every set.
+
+The last statement then reads identifiers under one collation, and warnings in the script's header say what
+the script did.
+
+- When the catalogue records the collation of the first set's identifier, the script uses that collation. It
+  adds `COLLATE <that collation>` to each set whose recorded collation differs.
+- Otherwise the script uses the home database's default collation. It adds `COLLATE DATABASE_DEFAULT` to every
+  identifier that the catalogue records as a character column: `char`, `varchar`, `nchar`, `nvarchar` or
+  `sysname`.
+
+The first warning names the sets that got a COLLATE (their number, when there are more than five), the
+collation the script uses, and two sets whose recorded collations differ. The COLLATE can change which
+identifiers match, for example whether `a1` and `A1` are the same. Sets without COLLATE keep their own
+collation when they are compared only with each other.
+
+If the plugin could not check some sets, a second warning names them, each with the reason: the identifier's
+SQL is not just the name of its catalogue column, the catalogue records no type or no collation for it, or
+the catalogue records a type that the plugin does not know as a character type. The last one happens for a
+user-defined type. The script reads those identifiers as they are.
+
+In every other case the staged script is written without any added COLLATE, so that a cohort whose staged
+script already runs keeps its result. SQL Server may be able to combine the sets without help in these cases:
+
+- An identifier already has a COLLATE in the last statement. A set on the home server has one when its
+  identifier's SQL ends with COLLATE. A set on a linked server has one when the catalogue records its
+  collation and the first set's, and they differ: the script then reads it under the first set's collation.
+  A COLLATE in the SQL of a set on a linked server does not count, because it stays in the query that runs on
+  that server. One COLLATE can let SQL Server combine all the sets, and how far it reaches depends on the set
+  operations and their brackets. The plugin does not work that out.
+- An identifier is a number, a `uniqueidentifier` or another type that is not a character type. SQL Server
+  then converts the text it is compared with, and collations play no part in that comparison.
+- The identifiers are at different column positions. SQL Server compares columns by position, so two
+  identifiers with different collations may never be compared with each other.
+
+The script for inspection never changes: it shows RDMP's SQL.
+
+One limit remains. The plugin takes an identifier that it cannot verify for text. If such an identifier is in
+fact a number or a `uniqueidentifier`, the cohort may have run without help, and the script then gets a
+COLLATE that it did not need. For identifiers made of digits only, such as CHI, a COLLATE cannot change which
+identifiers match.
+
+The staged script can therefore still stop with error 468:
+
+- The catalogue does not record the collation of a set that differs.
+- A set that the plugin could not check differs from the sets it is compared with.
+- An identifier already has a COLLATE, but that COLLATE does not reach the sets that differ.
+- An identifier of another type takes part, but not in the comparison of the sets that differ.
+
+To see each temp table's collation, run this in the same query window after the error:
+
+```sql
+SELECT LEFT(t.name, CHARINDEX('___', t.name) - 1) AS [table], c.name AS [column], c.collation_name
+FROM tempdb.sys.tables AS t JOIN tempdb.sys.columns AS c ON c.object_id = t.object_id
+WHERE t.name LIKE '#rdmp[_]%'
+  AND t.object_id = OBJECT_ID('tempdb..' + LEFT(t.name, CHARINDEX('___', t.name) - 1))
+ORDER BY c.collation_name, [table];
+```
+
+Then do one of these, and compare the result with RDMP's cached build:
+
+- If the catalogue did not record the collation, synchronise the set's table in RDMP and write the script
+  again.
+- In the script's last statement, add a COLLATE after the identifier of each set that differs, for example
+  `SELECT [chi] COLLATE Latin1_General_BIN AS [chi] FROM #rdmp_s123`. If other lines of the last statement
+  already have a COLLATE, copy that one: two different COLLATE clauses also stop with error 468. Otherwise use
+  the collation of the other sets.
+
+To compare the result with RDMP's cached build, compare the two patient lists under a binary collation, in
+both directions. A comparison under a collation that ignores case can hide a difference: it treats `a1` and
+`A1` as the same patient, while the two lists may hold different ones. EXCEPT ignores how often an identifier
+occurs, so also compare the number of rows per identifier if a list can hold an identifier more than once.
+For example, with the cached patient list in a temp table `#rdmp_cache`:
+
+```sql
+SELECT [chi] COLLATE Latin1_General_BIN2 FROM #rdmp_cohort
+EXCEPT
+SELECT [chi] COLLATE Latin1_General_BIN2 FROM #rdmp_cache;
+```
+
+Run it again with the two tables swapped. Both queries must return no rows, and the two tables must have the
+same number of rows.
+
 ## Tests
 
 The tests are in `HICPluginTests/LinkedServerCohortSql/`. Tests without a database check where each set runs,
-the header, both scripts, the staged refusals, and the menu and command-line arguments. Each message that tells
-the user to do something has a test that does it and checks that the cohort then builds.
+the header, both scripts, the staged refusals, the collation warnings, and the menu and command-line
+arguments. Each message that tells the user to do something has a test that does it and checks that the cohort
+then builds.
 `LoopbackDatabaseTests` create test databases and a loopback linked server (one that points back to the same
 server), run both scripts, and compare them with RDMP's query builder and with hand-calculated results. They
 are Inconclusive when the test login cannot create a linked server, for example on LocalDB; set

@@ -75,7 +75,11 @@ internal sealed class LinkedServerCohortSqlBuilder
         var remotes = placements.Where(p => p.Kind != SetPlacementKind.Home).ToArray();
         var warnings = new List<string>();
         warnings.AddRange(TopXWarnings(placements));
-        if (staged) CheckStaged(placements);
+        if (staged)
+        {
+            CheckStaged(placements);
+            DecideStagedIdentifierCollation(first, placements, homeDatabase, warnings);
+        }
 
         // Each query on a linked server uses the USE form when it can. That form switches to the right database itself,
         // so it works whatever the link login's default database is, and that default is often master. The plugin falls
@@ -123,6 +127,7 @@ internal sealed class LinkedServerCohortSqlBuilder
                 var id = Identifier(placement.Set);
                 var name = SqlServerOpenQueryWrapper.QuoteIdentifier(SqlServerResultColumnResolver.DimensionName(id), syntax);
                 placement.Collation = CollationClause.Decide(Identifier(first), id);
+                placement.RemoteIdentifierName = name;
                 Wrap(placement, block, warnings);
                 placement.HomeSql = $"SELECT {name}{placement.Collation} AS {name} FROM {placement.Placeholder}";
             }
@@ -132,6 +137,108 @@ internal sealed class LinkedServerCohortSqlBuilder
         var touched = placements.SelectMany(p => p.SetTables.Concat(p.PitTables)).Distinct().ToArray();
         return new RenderedCohort(cic, root, placements, homeServer, homeDatabase,
             QueryBuilder.GetParameterDeclarationSQL(pm.GetFinalResolvedParametersList()), warnings, touched, syntax, staged);
+    }
+
+    /// <summary>
+    /// Staged script only. When the catalogue records different collations for the identifiers of two sets, SQL Server
+    /// cannot combine them, and RDMP's own query for the cohort fails for the same reason. RDMP's cached build still works,
+    /// because the cache stores every set's identifier under the cache database's collation. The staged script then reads
+    /// identifiers under one collation in its last statement, and warnings say which sets and which collation.
+    /// <para>The script stays as it is in three cases where SQL Server may be able to combine the sets without help, so
+    /// that a cohort that runs keeps its result. First, an identifier already has a COLLATE in the last statement: how far
+    /// one COLLATE reaches depends on the set operations and their brackets. Second, an identifier is recorded with a type
+    /// that is not a character type: SQL Server then converts the text it is compared with, and collations play no part.
+    /// Third, the identifiers are not all at the same column position: SQL Server compares columns by position, so two
+    /// identifiers with different collations may never be compared with each other.</para>
+    /// <para>An identifier that the plugin cannot verify counts as text here. If it is a number, the script can get a
+    /// COLLATE that it did not need.</para>
+    /// </summary>
+    private static void DecideStagedIdentifierCollation(AggregateConfiguration first, SetPlacement[] placements, string homeDatabase,
+        List<string> warnings)
+    {
+        // A set without exactly one identifier gets RDMP's own error later, when RDMP writes its SQL.
+        if (placements.Any(p => p.Set.AggregateDimensions.Count(d => d.IsExtractionIdentifier) != 1)) return;
+        if (placements.Any(p => HasCollateInLastStatement(first, p))) return;
+        if (placements.Any(p => CollationClause.IsRecordedAsAnotherType(Identifier(p.Set)))) return;
+        if (placements.Select(IdentifierPosition).Distinct().Count() > 1) return;
+        var decision = CollationClause.DecideStaged(Identifier(first), placements.Select(p => Identifier(p.Set)).ToArray());
+        if (decision == null) return;
+        foreach (var placement in placements) placement.StagedIdentifierCollation = decision.For(Identifier(placement.Set));
+
+        var changed = placements.Where(p => p.StagedIdentifierCollation != null).Select(p => Identifier(p.Set)).ToArray();
+        var which = changed.Length == 1 ? $"identifier of {Sets(changed)}"
+            : changed.Length <= NamedSetsLimit ? $"identifiers of {Sets(changed)}"
+            : $"identifiers of {changed.Length} sets";
+        var under = decision.HomeDatabaseDefault
+            ? $"the default collation of database {homeDatabase}, because the plugin cannot verify the collation of the identifier of {WithId(first)}"
+            : $"{decision.Collation}, the collation of the identifier of {WithId(first)}";
+        warnings.Add($"The last statement of this script reads the {which} under {under}. " +
+                     (changed.Length > NamedSetsLimit ? "Each of those sets has COLLATE on its line in that statement. " : "") +
+                     "The plugin added this because the catalogue records different collations for the patient identifiers of this " +
+                     $"cohort, {CollationClause.Recorded(decision.A)} for {WithId(decision.A.AggregateConfiguration)} and " +
+                     $"{CollationClause.Recorded(decision.B)} for {WithId(decision.B.AggregateConfiguration)}, and SQL Server cannot " +
+                     "combine text columns that have different collations (error 468). This can change which identifiers match, for " +
+                     "example whether two that differ only in upper and lower case are the same. Sets without COLLATE on their line " +
+                     "keep their own collation when they are compared only with each other. Compare the patient list with RDMP's " +
+                     "cached build before you use the result.");
+
+        // The sets the script reads as they are although the plugin does not know their collation, each with the reason.
+        var asTheyAre = placements.Where(p => p.StagedIdentifierCollation == null).Select(p => Identifier(p.Set)).ToArray();
+        var notPlain = asTheyAre.Where(d => !CollationClause.IsPlain(d)).ToArray();
+        var noType = asTheyAre.Where(d => CollationClause.IsPlain(d) && string.IsNullOrWhiteSpace(d.ColumnInfo.Data_type)).ToArray();
+        var otherType = asTheyAre.Where(d => CollationClause.IsPlain(d) && !string.IsNullOrWhiteSpace(d.ColumnInfo.Data_type) &&
+                                             !CollationClause.IsCharacterType(d.ColumnInfo.Data_type)).ToArray();
+        var noCollation = asTheyAre.Where(d => CollationClause.IsPlainText(d) && CollationClause.Recorded(d) == null).ToArray();
+        if (notPlain.Length + noType.Length + otherType.Length + noCollation.Length == 0) return;
+        var reasons = new List<string>();
+        if (notPlain.Length > 0) reasons.Add($"For {Sets(notPlain)}, the identifier's SQL is not just the name of its catalogue column.");
+        if (noType.Length > 0) reasons.Add($"For {Sets(noType)}, the catalogue records no type.");
+        if (otherType.Length > 0)
+            reasons.Add($"For {Sets(otherType)}, the catalogue records a type that the plugin does not know as a character type " +
+                        $"({string.Join(", ", otherType.Select(d => d.ColumnInfo.Data_type.Trim()).Distinct())}).");
+        if (noCollation.Length > 0) reasons.Add($"For {Sets(noCollation)}, the catalogue records no collation.");
+        warnings.Add("The script reads some patient identifiers as they are, because the plugin cannot verify their collation. " +
+                     string.Join(" ", reasons) + " If such an identifier has another collation than the sets it is compared with, " +
+                     "the script can still stop with error 468 (two text columns use different collations). The plugin's documentation " +
+                     "says what to do then.");
+    }
+
+    /// <summary>A warning names the sets that got a COLLATE when there are at most this many. Above it, it gives their number.</summary>
+    private const int NamedSetsLimit = 5;
+
+    /// <summary>
+    /// True when the staged script's last statement reads this set's identifier with a COLLATE whatever this class decides.
+    /// For a set on the home server, that is when the identifier's own SQL ends with one. For a set on a linked server, it is
+    /// when the script reads it under the first set's collation. A COLLATE in the SQL of a set on a linked server stays in
+    /// the query that runs there, so it does not count.
+    /// </summary>
+    private static bool HasCollateInLastStatement(AggregateConfiguration first, SetPlacement placement)
+    {
+        var id = Identifier(placement.Set);
+        return placement.Kind == SetPlacementKind.RemoteWhole
+            ? CollationClause.Decide(Identifier(first), id) != null
+            : CoreSelectList.TrailingCollation(id.SelectSQL ?? "", out _) != null;
+    }
+
+    /// <summary>
+    /// The position of the identifier among the columns that the last statement reads for this set, counted from 0. A set on
+    /// a linked server is read with its identifier only.
+    /// </summary>
+    private static int IdentifierPosition(SetPlacement placement)
+    {
+        if (placement.Kind == SetPlacementKind.RemoteWhole) return 0;
+        for (var i = 0; i < placement.HomeColumns.Count; i++)
+            if (placement.HomeColumns[i].Dimension is { IsExtractionIdentifier: true }) return i;
+        return -1;
+    }
+
+    /// <summary>Names a set with its ID, because two sets of a cohort can have the same name.</summary>
+    private static string WithId(AggregateConfiguration set) => $"{Describe(set)} (ID {set.ID})";
+
+    private static string Sets(IReadOnlyList<AggregateDimension> identifiers)
+    {
+        var names = identifiers.Select(d => WithId(d.AggregateConfiguration)).ToArray();
+        return names.Length == 1 ? names[0] : string.Join(", ", names[..^1]) + " and " + names[^1];
     }
 
     /// <summary>RDMP writes TOP X without ORDER BY, so SQL Server may keep different rows of such a set on each run.</summary>

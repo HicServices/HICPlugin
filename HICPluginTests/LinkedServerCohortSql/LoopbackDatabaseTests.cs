@@ -88,6 +88,12 @@ public sealed class LoopbackDatabaseTests : DatabaseTests
                 INSERT INTO dbo.Texts VALUES (1, 'a' + {NewLineSql} + 'b'), (2, 'ab');
                 CREATE TABLE dbo.CaseTuples(id int NOT NULL, label varchar(20) COLLATE Latin1_General_CS_AS);
                 INSERT INTO dbo.CaseTuples VALUES (1,'A'),(2,'a');
+                CREATE TABLE dbo.IdBinary(id varchar(10) COLLATE Latin1_General_BIN);
+                INSERT INTO dbo.IdBinary VALUES ('1'),('2'),('3'),('4'),('5'),('a');
+                CREATE TABLE dbo.IdAccent(id varchar(11) COLLATE Latin1_General_CI_AS);
+                INSERT INTO dbo.IdAccent VALUES ('3'),('A');
+                CREATE TABLE dbo.IdLegacy(id varchar(10) COLLATE SQL_Latin1_General_CP1_CI_AS);
+                INSERT INTO dbo.IdLegacy VALUES ('4');
                 USE master;
                 """);
         }
@@ -759,6 +765,284 @@ public sealed class LoopbackDatabaseTests : DatabaseTests
         Operation(f, SetOperation.INTERSECT);
         Assert.That(f.BuildStaged().Sql, Does.Contain($"SELECT [label] AS [label] FROM #rdmp_s{labels.ID}"));
         AssertMatchesRdmp(f, "a", "A");
+    }
+
+    // A cohort whose identifiers have three collations on the home server, in the shape
+    // (first INTERSECT second) EXCEPT (third UNION accent) EXCEPT legacy. The first three sets read a table with a binary
+    // collation, where 'a' and 'A' differ. The other two ignore case, each under a different collation. Returns the sets
+    // in that order.
+    private AggregateConfiguration[] ThreeCollations(CohortFixture f)
+    {
+        var first = ImportSet(f, "IdBinary", addToRoot: false);
+        var second = ImportSet(f, "IdBinary", addToRoot: false); f.Filter(second, "id <> '5'");
+        var third = ImportSet(f, "IdBinary", addToRoot: false); f.Filter(third, "id = '2'");
+        var accent = ImportSet(f, "IdAccent", addToRoot: false);
+        var legacy = ImportSet(f, "IdLegacy", addToRoot: false);
+        Operation(f, SetOperation.EXCEPT);
+        var both = new CohortAggregateContainer(CatalogueRepository, SetOperation.INTERSECT) { Order = 10 }; both.SaveToDatabase();
+        var either = new CohortAggregateContainer(CatalogueRepository, SetOperation.UNION) { Order = 20 }; either.SaveToDatabase();
+        f.Root.AddChild(both); f.Root.AddChild(either);
+        both.AddChild(first, 1); both.AddChild(second, 2);
+        either.AddChild(third, 21); either.AddChild(accent, 22);
+        f.Root.AddChild(legacy, 30);
+        return [first, second, third, accent, legacy];
+    }
+
+    private void AssertError468(TestDelegate run, string because) =>
+        Assert.That(Assert.Throws<SqlException>(run)!.Number, Is.EqualTo(468), because);
+
+    // The catalogue knows the first set's collation, so the two sets that differ are read under it: 'a' and 'A' stay two
+    // patients, as in the first set's own table. By hand: {1,2,3,4,a} without {2,3,A} without {4} leaves 1 and a.
+    [Test]
+    public void SetsWithThreeRecordedCollationsCombineUnderTheFirstSetsCollation()
+    {
+        var f = new CohortFixture(CatalogueRepository);
+        var sets = ThreeCollations(f);
+        var staged = f.BuildStaged();
+        foreach (var set in sets[3..])
+            Assert.That(staged.Sql, Does.Contain($"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_s{set.ID}"));
+        Assert.That(QueryStaged(staged.ToScript()), Is.EquivalentTo(new[] { "1", "a" }));
+        AssertError468(() => QueryStaged(staged.ToScript().Replace(" COLLATE Latin1_General_BIN", "")), "without the added COLLATE the staged script stops");
+        AssertError468(() => Query($"USE {Quote(_dbA)};" + new CohortQueryBuilder(f.Cic, null).SQL), "RDMP's own query cannot combine these sets either");
+    }
+
+    // The first set is like one met at a site: its SQL does not match the column the catalogue links it to, and the
+    // catalogue records no collation for it. The script then compares under the home database's default collation. When
+    // that collation ignores case, 'a' and 'A' are one patient, and only 1 is left.
+    [Test]
+    public void SetsWithThreeCollationsCombineUnderTheHomeDatabasesCollationWhenTheFirstSetsIsNotRecorded()
+    {
+        var f = new CohortFixture(CatalogueRepository);
+        var sets = ThreeCollations(f);
+        var id = sets[0].AggregateDimensions.Single();
+        id.SelectSQL = $"{Quote(_dbA)}..[IdBinary].[id]"; id.SaveToDatabase();
+        var column = id.ColumnInfo; column.Collation = null; column.SaveToDatabase();
+        sets[0].ClearAllInjections();
+        var staged = f.BuildStaged();
+        Assert.That(staged.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{sets[0].ID}"), "the plugin does not know that the first identifier is text");
+        foreach (var set in sets[1..])
+            Assert.That(staged.Sql, Does.Contain($"SELECT [id] COLLATE DATABASE_DEFAULT AS [id] FROM #rdmp_s{set.ID}"));
+        var ignoresCase = (int)Query($"USE {Quote(_dbA)}; SELECT CASE WHEN 'a' COLLATE DATABASE_DEFAULT = 'A' THEN 1 ELSE 0 END").Single() == 1;
+        Assert.That(QueryStaged(staged.ToScript()), Is.EquivalentTo(ignoresCase ? new[] { "1" } : new[] { "1", "a" }));
+        AssertError468(() => QueryStaged(staged.ToScript().Replace(" COLLATE DATABASE_DEFAULT", "")), "without the added COLLATE the staged script stops");
+    }
+
+    private static List<string> LowerCase(IEnumerable<object> patients) => patients.Select(p => p.ToString()!.ToLowerInvariant()).ToList();
+
+    // The cohort is First UNION Linked UNION (Lower INTERSECT Upper). The catalogue records a binary collation for First and
+    // one that ignores case for the other three. The script already runs: the set on the linked server reads under the first
+    // set's collation, and that COLLATE lets SQL Server combine all the sets. Lower holds 'a' and Upper holds 'A'. They are
+    // compared with each other under their own collation, so they are one patient. By hand: 1, 3 and that patient.
+    // A COLLATE on Lower and Upper would make them two patients and leave only 1 and 3, so the plugin must not add one.
+    [Test]
+    public void ACohortThatAlreadyRunsKeepsItsPatientsWhenTheRecordedCollationsDiffer()
+    {
+        var f = new CohortFixture(CatalogueRepository);
+        var first = ImportSet(f, "IdBinary"); f.Filter(first, "id = '1'");
+        var linked = ImportSet(f, "IdAccent", server: _link); f.Filter(linked, "id = '3'");
+        var lower = ImportSet(f, "CaseHome", addToRoot: false); f.Filter(lower, "id = 'a' COLLATE Latin1_General_CS_AS");
+        var upper = ImportSet(f, "CaseHome", addToRoot: false); f.Filter(upper, "id = 'A' COLLATE Latin1_General_CS_AS");
+        Operation(f, SetOperation.UNION);
+        var both = new CohortAggregateContainer(CatalogueRepository, SetOperation.INTERSECT) { Order = 10 }; both.SaveToDatabase();
+        f.Root.AddChild(both); both.AddChild(lower, 1); both.AddChild(upper, 2);
+
+        var staged = f.BuildStaged();
+        Assert.That(staged.Sql, Does.Contain($"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_r{linked.ID}"));
+        var lowerLine = $"SELECT [id] AS [id] FROM #rdmp_s{lower.ID}";
+        var upperLine = $"SELECT [id] AS [id] FROM #rdmp_s{upper.ID}";
+        Assert.That(staged.Sql, Does.Contain(lowerLine).And.Contain(upperLine));
+        Assert.That(staged.Warnings, Has.None.Contain("different collations"));
+        Assert.That(LowerCase(QueryStaged(staged.ToScript())), Is.EquivalentTo(new[] { "1", "3", "a" }), "the staged script keeps the three patients");
+        Assert.That(LowerCase(Query(f.Build().ToScript())), Is.EquivalentTo(new[] { "1", "3", "a" }), "the script for inspection returns the same patients");
+
+        var withCollate = staged.ToScript()
+            .Replace(lowerLine, $"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_s{lower.ID}")
+            .Replace(upperLine, $"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_s{upper.ID}");
+        Assert.That(LowerCase(QueryStaged(withCollate)), Is.EquivalentTo(new[] { "1", "3" }), "a COLLATE on Lower and Upper would lose a patient");
+    }
+
+    // The cohort is (X INTERSECT Y) UNION C UNION D. X and Y write their column with two dots, not as the catalogue names
+    // it, so the plugin cannot verify them and reads them as they are. C and D have different recorded collations and get a
+    // COLLATE. X holds 'a' and Y holds 'A', both under a collation where case matters, and they are compared only with each
+    // other. So they stay two patients, the intersection is empty, and 3 and 4 are left. The second warning names X and Y.
+    [Test]
+    public void SetsThePluginCannotCheckKeepTheirOwnCollationWhenTheyAreComparedOnlyWithEachOther()
+    {
+        var f = new CohortFixture(CatalogueRepository);
+        var x = ImportSet(f, "CaseRemote", addToRoot: false); f.Filter(x, "id = 'a'");
+        var y = ImportSet(f, "CaseRemote", addToRoot: false); f.Filter(y, "id = 'A'");
+        foreach (var set in new[] { x, y })
+        {
+            var id = set.AggregateDimensions.Single(); id.SelectSQL = $"{Quote(_dbA)}..[CaseRemote].[id]"; id.SaveToDatabase();
+            set.ClearAllInjections();
+        }
+        Operation(f, SetOperation.UNION);
+        var both = new CohortAggregateContainer(CatalogueRepository, SetOperation.INTERSECT) { Order = 0 }; both.SaveToDatabase();
+        f.Root.AddChild(both); both.AddChild(x, 1); both.AddChild(y, 2);
+        var c = ImportSet(f, "IdAccent"); f.Filter(c, "id = '3'");
+        var d = ImportSet(f, "IdLegacy");
+
+        var staged = f.BuildStaged();
+        foreach (var set in new[] { x, y })
+            Assert.That(staged.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{set.ID}"));
+        foreach (var set in new[] { c, d })
+            Assert.That(staged.Sql, Does.Contain($"SELECT [id] COLLATE DATABASE_DEFAULT AS [id] FROM #rdmp_s{set.ID}"));
+        Assert.That(staged.Warnings, Has.One.Contain("the identifier's SQL is not just the name of its catalogue column")
+            .And.Contain($"(ID {x.ID})").And.Contain($"(ID {y.ID})"));
+        Assert.That(QueryStaged(staged.ToScript()), Is.EquivalentTo(new[] { "3", "4" }));
+        AssertError468(() => QueryStaged(staged.ToScript().Replace(" COLLATE DATABASE_DEFAULT", "")), "without the added COLLATE the staged script stops");
+    }
+
+    // Here the two sets the plugin cannot check have different collations themselves, so the script still stops with
+    // error 468, as the second warning says it can. The documentation's hand fix is to copy the COLLATE that the other
+    // lines of the last statement have onto the line of each such set. With it the script runs. When the home database's
+    // collation ignores case, 'a' and 'A' are then one patient.
+    [Test]
+    public void TheHandFixWorksWhenTwoSetsThePluginCannotCheckHaveDifferentCollations()
+    {
+        var f = new CohortFixture(CatalogueRepository);
+        var x = ImportSet(f, "IdBinary", addToRoot: false); f.Filter(x, "id = 'a'");
+        var y = ImportSet(f, "CaseRemote", addToRoot: false); f.Filter(y, "id = 'A'");
+        foreach (var (set, table) in new[] { (x, "IdBinary"), (y, "CaseRemote") })
+        {
+            var id = set.AggregateDimensions.Single(); id.SelectSQL = $"{Quote(_dbA)}..[{table}].[id]"; id.SaveToDatabase();
+            set.ClearAllInjections();
+        }
+        Operation(f, SetOperation.UNION);
+        var both = new CohortAggregateContainer(CatalogueRepository, SetOperation.INTERSECT) { Order = 0 }; both.SaveToDatabase();
+        f.Root.AddChild(both); both.AddChild(x, 1); both.AddChild(y, 2);
+        var c = ImportSet(f, "IdAccent"); f.Filter(c, "id = '3'");
+        ImportSet(f, "IdLegacy");
+
+        var staged = f.BuildStaged();
+        Assert.That(staged.Warnings, Has.One.Contain("can still stop with error 468 (two text columns use different collations)"));
+        AssertError468(() => QueryStaged(staged.ToScript()), "the two sets the plugin cannot check have different collations");
+
+        var script = staged.ToScript();
+        foreach (var set in new[] { x, y })
+            script = script.Replace($"SELECT [id] AS [id] FROM #rdmp_s{set.ID}", $"SELECT [id] COLLATE DATABASE_DEFAULT AS [id] FROM #rdmp_s{set.ID}");
+        var ignoresCase = (int)Query($"USE {Quote(_dbA)}; SELECT CASE WHEN 'a' COLLATE DATABASE_DEFAULT = 'A' THEN 1 ELSE 0 END").Single() == 1;
+        Assert.That(LowerCase(QueryStaged(script)), Is.EquivalentTo(ignoresCase ? new[] { "3", "4", "a" } : new[] { "3", "4" }));
+    }
+
+    /// <summary>Runs RDMP's own query, the script for inspection and the staged script, and checks that all three return
+    /// <paramref name="expected"/>. The cohorts that use it already run without help from the plugin.</summary>
+    private void AssertStagedMatchesRdmpAndTheScriptForInspection(CohortFixture f, params object[] expected)
+    {
+        var staged = f.BuildStaged();
+        Assert.That(staged.Warnings, Has.None.Contain("different collations"), "the plugin leaves the staged script as it was");
+        Assert.That(Query($"USE {Quote(_dbA)};" + new CohortQueryBuilder(f.Cic, null).SQL), Is.EquivalentTo(expected), "RDMP's own query");
+        Assert.That(Query(f.Build().ToScript()), Is.EquivalentTo(expected), "the script for inspection");
+        Assert.That(QueryStaged(staged.ToScript()), Is.EquivalentTo(expected), "the staged script");
+    }
+
+    // The cohort is Binary UNION Native UNION (Lower INTERSECT Upper). Binary, Lower and Upper hold a GUID as text, under
+    // two collations. Native holds a uniqueidentifier. SQL Server converts the text to uniqueidentifier for the UNION, so
+    // the collations play no part there, and the cohort runs. Lower and Upper hold the same GUID in lower and upper case,
+    // under a collation that ignores case, so they are one patient. A COLLATE on them would lose that patient.
+    [Test]
+    public void ACohortWithAUniqueidentifierSetKeepsItsPatientsWhenTheRecordedCollationsDiffer()
+    {
+        Execute($"""
+            USE {Quote(_dbA)};
+            CREATE TABLE dbo.BinaryIds(id varchar(36) COLLATE Latin1_General_BIN);
+            CREATE TABLE dbo.NativeIds(id uniqueidentifier);
+            CREATE TABLE dbo.LowerIds(id varchar(36) COLLATE Latin1_General_CI_AS);
+            CREATE TABLE dbo.UpperIds(id varchar(36) COLLATE Latin1_General_CI_AS);
+            INSERT dbo.BinaryIds VALUES ('00000000-0000-0000-0000-000000000001');
+            INSERT dbo.NativeIds VALUES ('00000000-0000-0000-0000-000000000002');
+            INSERT dbo.LowerIds VALUES ('00000000-0000-0000-0000-00000000000a');
+            INSERT dbo.UpperIds VALUES ('00000000-0000-0000-0000-00000000000A');
+            USE master;
+            """);
+        var f = new CohortFixture(CatalogueRepository);
+        ImportSet(f, "BinaryIds"); ImportSet(f, "NativeIds");
+        var lower = ImportSet(f, "LowerIds", addToRoot: false); var upper = ImportSet(f, "UpperIds", addToRoot: false);
+        Operation(f, SetOperation.UNION);
+        var pair = new CohortAggregateContainer(CatalogueRepository, SetOperation.INTERSECT) { Order = 3 }; pair.SaveToDatabase();
+        f.Root.AddChild(pair); pair.AddChild(lower, 4); pair.AddChild(upper, 5);
+        Assert.That(f.BuildStaged().Sql, Does.Not.Contain("COLLATE"));
+        AssertStagedMatchesRdmpAndTheScriptForInspection(f, Guid.Parse("00000000-0000-0000-0000-000000000001"),
+            Guid.Parse("00000000-0000-0000-0000-000000000002"), Guid.Parse("00000000-0000-0000-0000-00000000000a"));
+    }
+
+    // SQL Server compares columns by position. The first set selects (id, marker) and the second (marker, id). The first
+    // columns are both binary and the second both ignore case, so the cohort runs, and 'a' matches 'A' in the second column.
+    // The two identifiers have different collations but are never compared with each other. A COLLATE on one of them would
+    // make the second column binary and lose the row.
+    [Test]
+    public void ACohortWhoseIdentifiersAreAtDifferentPositionsKeepsItsRow()
+    {
+        Execute($"""
+            USE {Quote(_dbA)};
+            CREATE TABLE dbo.FirstPair(id varchar(10) COLLATE Latin1_General_BIN, marker varchar(10) COLLATE Latin1_General_CI_AS);
+            CREATE TABLE dbo.SecondPair(marker varchar(10) COLLATE Latin1_General_BIN, id varchar(10) COLLATE Latin1_General_CI_AS);
+            INSERT dbo.FirstPair VALUES ('1','a');
+            INSERT dbo.SecondPair VALUES ('1','A');
+            USE master;
+            """);
+        var f = new CohortFixture(CatalogueRepository);
+        var first = ImportSet(f, "FirstPair"); var second = ImportSet(f, "SecondPair");
+        foreach (var set in new[] { first, second })
+        {
+            var id = set.AggregateDimensions.Single(); id.Order = 2; id.SaveToDatabase();
+            AddDimension(set, "marker", set == first ? 3 : 1);
+            set.HavingSQL = "COUNT(*) > 0"; set.SaveToDatabase();
+        }
+        Operation(f, SetOperation.INTERSECT);
+        var sql = f.BuildStaged().Sql;
+        Assert.That(sql, Does.Contain($"SELECT [id] AS [id], [marker] AS [marker] FROM #rdmp_s{first.ID}"));
+        Assert.That(sql, Does.Contain($"SELECT [marker] AS [marker], [id] AS [id] FROM #rdmp_s{second.ID}"));
+        AssertStagedMatchesRdmpAndTheScriptForInspection(f, "1");
+    }
+
+    // A user-defined type can be named like a character type and be a number. SQL Server converts the text sets to the
+    // number, so the cohort runs. A COLLATE on the number would stop the script with error 447.
+    [Test]
+    public void ACohortWithANumberTypeNamedLikeACharacterTypeKeepsRunning()
+    {
+        Execute($"USE {Quote(_dbA)}; EXEC('CREATE TYPE dbo.varchar_key FROM int'); USE master;");
+        Execute($"USE {Quote(_dbA)}; CREATE TABLE dbo.NumericAlias(id dbo.varchar_key); INSERT dbo.NumericAlias VALUES (2); USE master;");
+        var f = new CohortFixture(CatalogueRepository);
+        var numeric = ImportSet(f, "NumericAlias");
+        Assert.That(numeric.AggregateDimensions.Single().ColumnInfo.Data_type, Is.EqualTo("varchar_key"), "RDMP records the type under its own name");
+        var binary = ImportSet(f, "IdBinary"); f.Filter(binary, "id = '1'");
+        var accent = ImportSet(f, "IdAccent"); f.Filter(accent, "id = '3'");
+        Operation(f, SetOperation.UNION);
+        Assert.That(f.BuildStaged().Sql, Does.Not.Contain("COLLATE"));
+        AssertStagedMatchesRdmpAndTheScriptForInspection(f, 1, 2, 3);
+    }
+
+    // The cohort is (Binary INTERSECT Alias) UNION Accent. Alias is a user-defined type over varchar. The catalogue records
+    // its collation, but the plugin does not know the type, so it reads the set as it is and names it in the second warning.
+    // Binary and Alias have different collations, so the script still stops with error 468. The documentation's hand fix is
+    // to copy the COLLATE that another line of the last statement has onto the line of that set. With it the script runs.
+    // By hand, under the binary collation: {1,2,3,4,5,a} and {1,A} share 1, and with {3,A} that gives 1, 3 and A.
+    [Test]
+    public void TheHandFixWorksForASetWhoseUserDefinedTypeThePluginDoesNotKnow()
+    {
+        Execute($"USE {Quote(_dbA)}; EXEC('CREATE TYPE dbo.PatientKey FROM varchar(12)'); USE master;");
+        Execute($"USE {Quote(_dbA)}; CREATE TABLE dbo.AliasIds(id dbo.PatientKey); INSERT dbo.AliasIds VALUES ('1'),('A'); USE master;");
+        var f = new CohortFixture(CatalogueRepository);
+        var binary = ImportSet(f, "IdBinary", addToRoot: false);
+        var alias = ImportSet(f, "AliasIds", addToRoot: false);
+        var column = alias.AggregateDimensions.Single().ColumnInfo;
+        Assert.That(column.Data_type, Is.EqualTo("PatientKey"), "RDMP records the type under its own name");
+        Assert.That(column.Collation, Is.Not.Null.And.Not.Empty.And.Not.EqualTo("Latin1_General_BIN"), "RDMP records the column's collation");
+        Operation(f, SetOperation.UNION);
+        var both = new CohortAggregateContainer(CatalogueRepository, SetOperation.INTERSECT) { Order = 0 }; both.SaveToDatabase();
+        f.Root.AddChild(both); both.AddChild(binary, 1); both.AddChild(alias, 2);
+        var accent = ImportSet(f, "IdAccent"); accent.Order = 30; accent.SaveToDatabase();
+
+        var staged = f.BuildStaged();
+        var accentLine = $"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_s{accent.ID}";
+        var aliasLine = $"SELECT [id] AS [id] FROM #rdmp_s{alias.ID}";
+        Assert.That(staged.Sql, Does.Contain(accentLine).And.Contain(aliasLine));
+        Assert.That(staged.Warnings, Has.One.Contain($"(ID {alias.ID})").And.Contain("does not know as a character type (PatientKey)")
+            .And.Contain("can still stop with error 468"));
+        AssertError468(() => QueryStaged(staged.ToScript()), "Binary and Alias have different collations and no COLLATE");
+        var script = staged.ToScript().Replace(aliasLine, $"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_s{alias.ID}");
+        Assert.That(QueryStaged(script), Is.EquivalentTo(new[] { "1", "3", "A" }));
     }
 
     [Test]

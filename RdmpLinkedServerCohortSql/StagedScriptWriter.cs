@@ -92,17 +92,22 @@ internal static class StagedScriptWriter
     }
 
     // Reads a set back from its temp table with the same columns, order and names as the script for inspection. A column
-    // gets COLLATE only where the set's own SQL ends with one, because a temp-table column keeps its collation but not the
-    // stronger effect of an explicit COLLATE.
+    // gets COLLATE where the set's own SQL ends with one, because a temp-table column keeps its collation but not the
+    // stronger effect of an explicit COLLATE. The identifier also gets one when the catalogue records different collations
+    // for the identifiers of two sets (CollationClause.DecideStaged).
     private static string Projection(SetPlacement placement, RenderedCohort rendered)
     {
         if (placement.Kind == SetPlacementKind.RemoteWhole)
-            return placement.HomeSql.Replace(placement.Placeholder, placement.TempTable, StringComparison.Ordinal);
+            return placement.StagedIdentifierCollation == null
+                ? placement.HomeSql.Replace(placement.Placeholder, placement.TempTable, StringComparison.Ordinal)
+                : $"SELECT {placement.RemoteIdentifierName}{placement.StagedIdentifierCollation} AS {placement.RemoteIdentifierName} FROM {placement.TempTable}";
         return "SELECT " + string.Join(", ", placement.HomeColumns.Select(c =>
         {
             var name = SqlServerOpenQueryWrapper.QuoteIdentifier(c.Name, rendered.Syntax);
             var collation = CoreSelectList.TrailingCollation(c.Expression, out _);
-            return name + (collation == null ? "" : " COLLATE " + collation) + " AS " + name;
+            var clause = collation != null ? " COLLATE " + collation :
+                c.Dimension is { IsExtractionIdentifier: true } ? placement.StagedIdentifierCollation ?? "" : "";
+            return name + clause + " AS " + name;
         })) + " FROM " + placement.TempTable;
     }
 

@@ -32,6 +32,11 @@ internal sealed class SetPlacement(AggregateConfiguration set, ITableInfo[] setT
     public RemoteBatchForm RemoteBatchForm { get; internal set; }
     public IReadOnlyList<ResultColumn> ResultColumns { get; internal set; } = Array.Empty<ResultColumn>();
     public string Collation { get; internal set; }
+    /// <summary>Staged script: the COLLATE clause for this set's identifier in the last statement, which combines the temp
+    /// tables. Null when the identifier is read as it is.</summary>
+    public string StagedIdentifierCollation { get; internal set; }
+    /// <summary>A set on a linked server: the quoted name of its identifier column.</summary>
+    public string RemoteIdentifierName { get; internal set; }
     public string RemoteSql { get; internal set; }
     public string HomeSql { get; internal set; }
     public AggregateConfiguration RemoteAggregate => Kind == SetPlacementKind.RemoteWhole ? Set : Pit;

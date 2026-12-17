@@ -437,4 +437,313 @@ public sealed class StagedTests : UnitTests
         Assert.That(sql.IndexOf("SELECT 1 AS [n]", StringComparison.Ordinal), Is.LessThan(positions[0] + 1));
         Assert.That(sql, Does.Contain($"SELECT {expected.Length + 1} AS [n], N'Final cohort'"));
     }
+
+    // The tests from here on are about the collation of the patient identifiers in the last statement, which combines the
+    // temp tables. A temp table keeps each identifier's own collation, and SQL Server cannot combine two text columns
+    // that have different collations (error 468).
+
+    [Test]
+    public void AHomeSetWhoseRecordedCollationDiffersFromTheFirstSetsIsReadUnderTheFirstSetsCollation()
+    {
+        var first = _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        var other = _f.Set("B", idType: "varchar(11)", collation: "Latin1_General_CI_AS");
+        var same = _f.Set("C", idType: "varchar(10)", collation: "latin1_general_bin");
+        var unrecorded = _f.Set("D", idType: "varchar(10)");
+        var result = _f.BuildStaged();
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_s{other.ID}"));
+        foreach (var set in new[] { first, same, unrecorded })
+            Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{set.ID}"), $"{set} is read as it is");
+        Assert.That(result.Warnings, Has.Count.EqualTo(2));
+        Assert.That(result.Warnings[0], Does.Contain($"Latin1_General_BIN for set A (ID {first.ID}) and Latin1_General_CI_AS for set B (ID {other.ID})")
+            .And.Contain("(error 468)")
+            .And.Contain($"reads the identifier of set B (ID {other.ID}) under Latin1_General_BIN, the collation of the identifier of set A (ID {first.ID})")
+            .And.Contain("This can change which identifiers match")
+            .And.Contain("Compare the patient list with RDMP's cached build"));
+        Assert.That(result.Warnings[1], Does.Contain($"For set D (ID {unrecorded.ID}), the catalogue records no collation.")
+            .And.Contain("can still stop with error 468 (two text columns use different collations)"));
+        Assert.That(result.Warnings[1], Does.Not.Contain("set C"), "set C has the first set's collation, so the plugin has checked it");
+        Assert.That(result.ToScript(), Does.Contain("-- WARNING: The last statement of this script reads the identifier of set B"));
+    }
+
+    // The first set here is like one met at a site: its SQL names another column than the catalogue links it to, and the
+    // catalogue records no collation for it. So the plugin cannot tell what the other identifiers should match.
+    [Test]
+    public void WithoutARecordedCollationForTheFirstSetEveryPlainTextIdentifierIsReadUnderTheHomeDatabasesCollation()
+    {
+        var first = _f.Set("A", idType: "char(10)");
+        var id = first.AggregateDimensions.Single(); id.SelectSQL = "[HomeDb]..[A].[id]"; id.SaveToDatabase(); first.ClearAllInjections();
+        var unrecorded = _f.Set("B", idType: "varchar(10)");
+        var accent = _f.Set("C", idType: "varchar(11)", collation: "Latin1_General_CI_AS");
+        var legacy = _f.Set("D", idType: "varchar(10)", collation: "SQL_Latin1_General_CP1_CI_AS");
+        var result = _f.BuildStaged();
+        foreach (var set in new[] { unrecorded, accent, legacy })
+            Assert.That(result.Sql, Does.Contain($"SELECT [id] COLLATE DATABASE_DEFAULT AS [id] FROM #rdmp_s{set.ID}"), $"{set} is text");
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{first.ID}"), "the plugin cannot verify the first set's identifier");
+        Assert.That(result.Warnings, Has.Count.EqualTo(2));
+        Assert.That(result.Warnings[0], Does.Contain($"Latin1_General_CI_AS for set C (ID {accent.ID}) and SQL_Latin1_General_CP1_CI_AS for set D (ID {legacy.ID})")
+            .And.Contain($"reads the identifiers of set B (ID {unrecorded.ID}), set C (ID {accent.ID}) and set D (ID {legacy.ID}) " +
+                         "under the default collation of database HomeDb, " +
+                         $"because the plugin cannot verify the collation of the identifier of set A (ID {first.ID})"));
+        Assert.That(result.Warnings[1], Does.Contain($"For set A (ID {first.ID}), the identifier's SQL is not just the name of its catalogue column."));
+    }
+
+    [Test]
+    public void ASetOnALinkedServerIsAlsoReadUnderTheHomeDatabasesCollation()
+    {
+        _f.Set("A", idType: "varchar(10)");
+        var home = _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CS_AS");
+        var remote = _f.Set("R", "remote", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var sql = _f.BuildStaged().Sql;
+        Assert.That(sql, Does.Contain($"SELECT [id] COLLATE DATABASE_DEFAULT AS [id] FROM #rdmp_s{home.ID}"));
+        Assert.That(sql, Does.Contain($"SELECT [id] COLLATE DATABASE_DEFAULT AS [id] FROM #rdmp_r{remote.ID}"));
+    }
+
+    [TestCase("Latin1_General_BIN")] [TestCase(null)]
+    public void TheStagedScriptAddsNoCollateWhenTheRecordedCollationsAgree(string firstCollation)
+    {
+        _f.Set("A", idType: "varchar(10)", collation: firstCollation);
+        _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        _f.Set("C", idType: "varchar(10)", collation: "LATIN1_GENERAL_BIN");
+        _f.Set("D", idType: "varchar(10)");
+        _f.Set("E");
+        var result = _f.BuildStaged();
+        Assert.That(result.Sql, Does.Not.Contain("COLLATE"));
+        Assert.That(result.Warnings, Is.Empty);
+    }
+
+    // The cohort's author has chosen how the identifiers compare, and a second COLLATE with another collation would stop
+    // the script with error 468.
+    [Test]
+    public void AnIdentifierWithItsOwnCollateKeepsTheStagedScriptAsItWas()
+    {
+        _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        var other = _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var own = _f.Set("C", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var id = own.AggregateDimensions.Single(); id.SelectSQL += " COLLATE Latin1_General_CS_AS"; id.Alias = "id"; id.SaveToDatabase();
+        own.ClearAllInjections();
+        var result = _f.BuildStaged();
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{other.ID}"));
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] COLLATE Latin1_General_CS_AS AS [id] FROM #rdmp_s{own.ID}"));
+        Assert.That(result.Warnings, Is.Empty);
+    }
+
+    // The script already reads such a set under the first set's collation, so nothing new is written and no warning is added.
+    [Test]
+    public void WhenOnlyASetOnALinkedServerDiffersFromTheFirstSetTheStagedScriptStaysAsItWas()
+    {
+        var first = _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var same = _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var remote = _f.Set("R", "remote", idType: "varchar(10)", collation: "Latin1_General_CS_AS");
+        var result = _f.BuildStaged();
+        foreach (var set in new[] { first, same })
+            Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{set.ID}"));
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] COLLATE Latin1_General_CI_AS AS [id] FROM #rdmp_r{remote.ID}"));
+        Assert.That(result.Warnings, Has.None.Contain("different collations"));
+    }
+
+    [Test]
+    public void TheScriptForInspectionKeepsRdmpsSqlWhenTheRecordedCollationsDiffer()
+    {
+        _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var result = _f.Build();
+        Assert.That(result.Sql, Does.Not.Contain("COLLATE"));
+        Assert.That(result.Warnings, Is.Empty);
+    }
+
+    private CohortAggregateContainer Sub(SetOperation operation, int order, params AggregateConfiguration[] sets)
+    {
+        var sub = new CohortAggregateContainer(Repository, operation) { Order = order };
+        sub.SaveToDatabase();
+        _f.Root.AddChild(sub);
+        for (var i = 0; i < sets.Length; i++) sub.AddChild(sets[i], i + 1);
+        return sub;
+    }
+
+    // The cohort is First UNION Linked UNION (Lower INTERSECT Upper). The set on the linked server already reads under the
+    // first set's collation, and that COLLATE lets SQL Server combine all the sets. Lower and Upper are compared with each
+    // other under their own collation, which ignores case. A COLLATE on them would make 'a' and 'A' two patients.
+    [Test]
+    public void AnIdentifierThatAlreadyHasACollateOnALinkedServerKeepsTheStagedScriptAsItWas()
+    {
+        var first = _f.Set("First", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        var linked = _f.Set("Linked", "remote", idType: "varchar(11)", collation: "Latin1_General_CI_AS");
+        var lower = _f.Set("Lower", idType: "varchar(10)", collation: "Latin1_General_CI_AS", addToRoot: false);
+        var upper = _f.Set("Upper", idType: "varchar(10)", collation: "Latin1_General_CI_AS", addToRoot: false);
+        Sub(SetOperation.INTERSECT, 9, lower, upper);
+        var result = _f.BuildStaged();
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_r{linked.ID}"));
+        foreach (var set in new[] { first, lower, upper })
+            Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{set.ID}"), $"{set} is read as it is");
+        Assert.That(result.Warnings, Has.None.Contain("different collations"));
+    }
+
+    // The same holds in every position: the plugin does not work out how far one COLLATE reaches.
+    [Test]
+    public void AnIdentifierThatAlreadyHasACollateKeepsTheStagedScriptAsItWasAlsoInsideAnotherContainer()
+    {
+        _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        var other = _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var own = _f.Set("C", idType: "varchar(10)", collation: "Latin1_General_CI_AS", addToRoot: false);
+        var id = own.AggregateDimensions.Single(); id.SelectSQL += " COLLATE Latin1_General_CS_AS"; id.Alias = "id"; id.SaveToDatabase();
+        own.ClearAllInjections();
+        var inner = _f.Set("D", idType: "varchar(10)", collation: "SQL_Latin1_General_CP1_CI_AS", addToRoot: false);
+        Sub(SetOperation.EXCEPT, 9, own, inner);
+        var result = _f.BuildStaged();
+        foreach (var set in new[] { other, inner })
+            Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{set.ID}"), $"{set} is read as it is");
+        Assert.That(result.Warnings, Is.Empty);
+    }
+
+    // Only a COLLATE that SQL Server reads counts. The word in a comment does not let SQL Server combine the sets.
+    [Test]
+    public void TheWordCollateInACommentDoesNotKeepTheStagedScriptAsItWas()
+    {
+        var first = _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        var other = _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var remote = _f.Set("R", "remote", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        var id = remote.AggregateDimensions.Single(); id.SelectSQL += " /* no COLLATE */"; id.Alias = "id"; id.SaveToDatabase();
+        remote.ClearAllInjections();
+        var result = _f.BuildStaged();
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{first.ID}"));
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_s{other.ID}"));
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_r{remote.ID}"));
+        Assert.That(result.Warnings, Has.One.Contain($"For set R (ID {remote.ID}), the identifier's SQL is not just the name of its catalogue column."));
+    }
+
+    // Where a set of another type is compared with text, SQL Server converts the text, and the collations play no part. So
+    // the cohort may run as it is, and the plugin leaves it alone. A user-defined type can be named like a character type
+    // and still be a number, so only a whole type name counts.
+    [TestCase("int")] [TestCase("bigint")] [TestCase("uniqueidentifier")] [TestCase("xml")] [TestCase("varchar_key")] [TestCase("charity")]
+    public void AnIdentifierRecordedWithAnotherTypeKeepsTheStagedScriptAsItWas(string type)
+    {
+        _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        _f.Set("X", idType: type);
+        var result = _f.BuildStaged();
+        Assert.That(result.Sql, Does.Not.Contain("COLLATE"));
+        Assert.That(result.Warnings, Is.Empty);
+    }
+
+    // The catalogue records a collation only for text. So a type the plugin does not know, with a collation, is read as it
+    // is and named in the second warning. Examples are a user-defined type over varchar, and text, which SQL Server cannot
+    // combine anyway (error 5335).
+    [TestCase("PatientKey")] [TestCase("text")]
+    public void AnIdentifierOfAnUnknownTypeWithACollationIsReadAsItIsAndNamedInTheSecondWarning(string type)
+    {
+        _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        var other = _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var alias = _f.Set("X", idType: type, collation: "Latin1_General_CI_AS");
+        var result = _f.BuildStaged();
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] COLLATE Latin1_General_BIN AS [id] FROM #rdmp_s{other.ID}"));
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{alias.ID}"));
+        Assert.That(result.Warnings[1], Does.Contain(
+            $"For set X (ID {alias.ID}), the catalogue records a type that the plugin does not know as a character type ({type})."));
+    }
+
+    [TestCase("char", true)] [TestCase("char(10)", true)] [TestCase("VARCHAR(max)", true)] [TestCase(" nvarchar ( 20 ) ", true)]
+    [TestCase("[nchar](5)", true)] [TestCase("sysname", true)]
+    [TestCase("varchar_key", false)] [TestCase("charity", false)] [TestCase("varchar(10) NOT NULL", false)] [TestCase("text", false)]
+    [TestCase("ntext", false)] [TestCase("xml", false)] [TestCase("int", false)] [TestCase("uniqueidentifier", false)]
+    [TestCase("", false)] [TestCase(null, false)]
+    public void OnlyAWholeCharacterTypeNameCountsAsACharacterType(string type, bool expected) =>
+        Assert.That(CollationClause.IsCharacterType(type), Is.EqualTo(expected));
+
+    // SQL Server compares columns by position. Here the identifier is the first column of one set and the second of the
+    // other, so the two identifiers are never compared with each other, and their different collations do no harm.
+    [Test]
+    public void IdentifiersAtDifferentColumnPositionsKeepTheStagedScriptAsItWas()
+    {
+        var first = _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        var second = _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        foreach (var set in new[] { first, second })
+        {
+            var id = set.AggregateDimensions.Single(); id.Order = 2; id.SaveToDatabase();
+            _f.AddDimension(set, "marker", "varchar(10)", set == first ? 3 : 1, set == first ? "Latin1_General_CI_AS" : "Latin1_General_BIN");
+            set.HavingSQL = "COUNT(*) > 0"; set.SaveToDatabase();
+        }
+        var result = _f.BuildStaged();
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id], [marker] AS [marker] FROM #rdmp_s{first.ID}"));
+        Assert.That(result.Sql, Does.Contain($"SELECT [marker] AS [marker], [id] AS [id] FROM #rdmp_s{second.ID}"));
+        Assert.That(result.Warnings, Is.Empty);
+    }
+
+    // With the identifier at the same position in every set, the rule acts, and only the identifier gets the COLLATE.
+    [Test]
+    public void AnExtraColumnDoesNotStopTheRuleWhenTheIdentifiersAreAtTheSamePosition()
+    {
+        var first = _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        var second = _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        foreach (var set in new[] { first, second }) _f.AddDimension(set, "marker", "varchar(10)", 5, "Latin1_General_CI_AS");
+        var result = _f.BuildStaged();
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id], [marker] AS [marker] FROM #rdmp_s{first.ID}"));
+        Assert.That(result.Sql, Does.Contain($"SELECT [id] COLLATE Latin1_General_BIN AS [id], [marker] AS [marker] FROM #rdmp_s{second.ID}"));
+    }
+
+    // A long list of sets would hide the rest of the warning, so above five sets the warning gives their number.
+    [Test]
+    public void TheFirstWarningGivesTheNumberOfSetsWhenMoreThanFiveGotACollate()
+    {
+        _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        for (var i = 0; i < 6; i++) _f.Set("B" + i, idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        Assert.That(_f.BuildStaged().Warnings[0], Does.StartWith("The last statement of this script reads the identifiers of 6 sets under Latin1_General_BIN")
+            .And.Contain("Each of those sets has COLLATE on its line in that statement."));
+    }
+
+    [TestCase("char(10)")] [TestCase("varchar(max)")] [TestCase("NVARCHAR(20)")] [TestCase("nchar")] [TestCase("[varchar](10)")] [TestCase("varchar (10)")] [TestCase("sysname")]
+    public void AnIdentifierThatIsACharacterTypeGetsTheCollate(string type)
+    {
+        var first = _f.Set("A", idType: "varchar(10)");
+        var id = first.AggregateDimensions.Single(); id.SelectSQL = "[HomeDb]..[A].[id]"; id.SaveToDatabase(); first.ClearAllInjections();
+        _f.Set("C", idType: "varchar(11)", collation: "Latin1_General_CI_AS");
+        _f.Set("D", idType: "varchar(10)", collation: "SQL_Latin1_General_CP1_CI_AS");
+        var text = _f.Set("X", idType: type);
+        Assert.That(_f.BuildStaged().Sql, Does.Contain($"SELECT [id] COLLATE DATABASE_DEFAULT AS [id] FROM #rdmp_s{text.ID}"));
+    }
+
+    // The cohort is (X INTERSECT Y) UNION C UNION D. X and Y write their column with two dots, not as the catalogue names
+    // it, so the plugin cannot verify them. The warnings must not claim that every comparison uses one collation.
+    [Test]
+    public void TheWarningsNameTheSetsThatGotACollateAndTheSetsThePluginCouldNotCheck()
+    {
+        var x = _f.Set("X", idType: "varchar(10)", collation: "Latin1_General_CS_AS", addToRoot: false);
+        var y = _f.Set("Y", idType: "varchar(10)", collation: "Latin1_General_CS_AS", addToRoot: false);
+        foreach (var set in new[] { x, y })
+        {
+            var id = set.AggregateDimensions.Single(); id.SelectSQL = id.SelectSQL.Replace(".[dbo].", ".."); id.SaveToDatabase();
+            set.ClearAllInjections();
+        }
+        Sub(SetOperation.INTERSECT, 0, x, y);
+        var c = _f.Set("C", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var d = _f.Set("D", idType: "varchar(10)", collation: "SQL_Latin1_General_CP1_CI_AS");
+        var result = _f.BuildStaged();
+        foreach (var set in new[] { x, y })
+            Assert.That(result.Sql, Does.Contain($"SELECT [id] AS [id] FROM #rdmp_s{set.ID}"), $"{set} is read as it is");
+        foreach (var set in new[] { c, d })
+            Assert.That(result.Sql, Does.Contain($"SELECT [id] COLLATE DATABASE_DEFAULT AS [id] FROM #rdmp_s{set.ID}"));
+        Assert.That(result.Warnings, Has.Count.EqualTo(2));
+        Assert.That(result.Warnings[0], Does.Contain($"reads the identifiers of set C (ID {c.ID}) and set D (ID {d.ID}) under the default collation of database HomeDb")
+            .And.Contain("Sets without COLLATE on their line keep their own collation when they are compared only with each other."));
+        Assert.That(result.Warnings[0], Does.Not.Contain("compares the identifiers under"));
+        Assert.That(result.Warnings[1], Does.Contain($"For set X (ID {x.ID}) and set Y (ID {y.ID}), the identifier's SQL is not just the name of its catalogue column."));
+    }
+
+    [Test]
+    public void TheSecondWarningGivesEachReasonWhyTheScriptReadsAnIdentifierAsItIs()
+    {
+        _f.Set("A", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        _f.Set("B", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var expression = _f.Set("E", idType: "varchar(10)", collation: "Latin1_General_CI_AS");
+        var id = expression.AggregateDimensions.Single(); id.SelectSQL = "[HomeDb]..[E].[id]"; id.SaveToDatabase();
+        expression.ClearAllInjections();
+        var noType = _f.Set("N", idType: "varchar(10)");
+        var column = noType.AggregateDimensions.Single().ColumnInfo; column.Data_type = null; column.SaveToDatabase(); noType.ClearAllInjections();
+        var noCollation = _f.Set("U", idType: "varchar(10)");
+        var same = _f.Set("S", idType: "varchar(10)", collation: "Latin1_General_BIN");
+        var warning = _f.BuildStaged().Warnings[1];
+        Assert.That(warning, Does.Contain($"For set E (ID {expression.ID}), the identifier's SQL is not just the name of its catalogue column.")
+            .And.Contain($"For set N (ID {noType.ID}), the catalogue records no type.")
+            .And.Contain($"For set U (ID {noCollation.ID}), the catalogue records no collation."));
+        Assert.That(warning, Does.Not.Contain($"(ID {same.ID})"));
+    }
 }
