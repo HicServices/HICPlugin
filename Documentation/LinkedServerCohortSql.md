@@ -112,6 +112,16 @@ The staged script also refuses three cases, which the script for inspection stil
 A set with TOP X gets a warning: RDMP writes TOP X without ORDER BY, so SQL Server may keep different rows on
 each run.
 
+One known defect remains for date and time columns. When RDMP's catalogue records a `datetime2` column without
+its precision, the plugin reads that column from a linked server as `datetime2(7)`. The value stays the same,
+but its text gains zeros: `.789` becomes `.7890000`. A filter on the home server that turns the column into
+text with fractions of a second, for example `CONVERT(varchar, col, 121)`, can then miss patients, without an
+error. This can only happen for a column that a patient index table on a linked server returns. Comparisons
+with a date, `YEAR()`, `DATEDIFF`, and columns of type `date` or `datetime` are not affected. `time` and
+`datetimeoffset` take the same path in the plugin and were not tested. To avoid the defect, give the column
+its real precision in RDMP, for example `CAST(stamp AS datetime2(3)) AS stamp`. The staged script's header
+lists the columns that each linked server returns, with their types.
+
 ## Patient identifiers with different collations
 
 A temp table keeps the collation of each set's patient identifier. SQL Server cannot combine two text columns
@@ -192,20 +202,32 @@ Then do one of these, and compare the result with RDMP's cached build:
   already have a COLLATE, copy that one: two different COLLATE clauses also stop with error 468. Otherwise use
   the collation of the other sets.
 
-To compare the result with RDMP's cached build, compare the two patient lists under a binary collation, in
-both directions. A comparison under a collation that ignores case can hide a difference: it treats `a1` and
-`A1` as the same patient, while the two lists may hold different ones. EXCEPT ignores how often an identifier
-occurs, so also compare the number of rows per identifier if a list can hold an identifier more than once.
-For example, with the cached patient list in a temp table `#rdmp_cache`:
+To compare the result with RDMP's cached build, compare the two patient lists under a binary collation, with
+the length of each identifier and the number of rows per identifier. A collation that ignores case can hide a
+difference: it treats `a1` and `A1` as the same patient, while the two lists may hold different ones. A
+binary collation still treats a value and the same value followed by spaces as equal, so the length is needed
+too. EXCEPT ignores how often an identifier occurs, so the number of rows is needed as well. For example,
+with the cached patient list in a temp table `#rdmp_cache`:
 
 ```sql
-SELECT [chi] COLLATE Latin1_General_BIN2 FROM #rdmp_cohort
-EXCEPT
-SELECT [chi] COLLATE Latin1_General_BIN2 FROM #rdmp_cache;
+;WITH lists AS (
+    SELECT 1 AS src, CONVERT(nvarchar(max), [chi]) COLLATE Latin1_General_BIN2 AS id FROM #rdmp_cohort
+    UNION ALL
+    SELECT 2, CONVERT(nvarchar(max), [chi]) COLLATE Latin1_General_BIN2 FROM #rdmp_cache
+), frequencies AS (
+    SELECT id, DATALENGTH(id) AS bytes,
+           COUNT_BIG(CASE WHEN src = 1 THEN 1 END) AS staged,
+           COUNT_BIG(CASE WHEN src = 2 THEN 1 END) AS cached
+    FROM lists
+    GROUP BY id, DATALENGTH(id)
+)
+SELECT COALESCE(SUM(staged), 0) AS staged_rows, COALESCE(SUM(cached), 0) AS cached_rows,
+       COUNT_BIG(CASE WHEN staged <> cached THEN 1 END) AS identifiers_with_different_counts
+FROM frequencies;
 ```
 
-Run it again with the two tables swapped. Both queries must return no rows, and the two tables must have the
-same number of rows.
+The two lists hold the same patients when `staged_rows` equals `cached_rows` and
+`identifiers_with_different_counts` is 0. The query returns only counts, no patient identifier.
 
 ## Tests
 
